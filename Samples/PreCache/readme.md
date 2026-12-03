@@ -2,7 +2,7 @@
 
 Use an existing Windows device to pre-cache DeployR content for itself and other devices on the network. This example configures BranchCache capacity, downloads driver packs matching the device, caches core content, and caches extra content only when the cache volume meets the capacity condition.
 
-The screenshots show the task sequence named **Cache Content Dynamicly**. All three scripts used by this example are in this folder.
+The screenshots show the task sequence named **Cache Content Dynamicly**. The configuration, driver-pack, and condition scripts are in this folder.
 
 ## Prerequisites
 
@@ -141,6 +141,20 @@ AND
 For example, a 600 GiB volume with 200 GiB free and a 50 GiB cache passes. With 199 GiB free and the same cache, it fails. Exactly 500 GiB total and 250 GiB reclaimable passes.
 
 Change `$minimumVolumeSize` and `$minimumReclaimableSpace` near the top of [ConditionFreeSpace.ps1](./ConditionFreeSpace.ps1) to customize this gate. These values are independent of the configuration script's sizing thresholds. The condition returns one Boolean: `$true` runs this step; `$false` or a condition error skips it. It does not clear or resize the cache and does not check the total size of the selected extra content.
+
+## Optional: skip downloads while on VPN
+
+Use [ConditionNotOnVPN.ps1](./ConditionNotOnVPN.ps1) as a PowerShell condition on the download group or individual steps:
+
+1. Paste the script into the chosen step or group's **Options > Conditions > Script** editor.
+2. Add any custom adapter names or description patterns to `$CustomVpnAdapterPatterns` near the top. Wildcards are supported, for example `'*Contoso Tunnel*'`.
+3. Test with your VPN connected and disconnected, including when DeployR runs as SYSTEM.
+
+The script returns `$false` when a connected Windows VPN profile or an active matching VPN adapter is detected; otherwise it returns `$true`. It checks common Windows, Cisco, GlobalProtect, Fortinet, WireGuard, OpenVPN, SonicWall, Ivanti/Pulse, Citrix, Check Point, Zscaler, and other adapter names. Adapter checks require an **Up** adapter with a usable IP address, not just an installed VPN client. Full Windows with the VpnClient, NetAdapter, and NetTCPIP modules is required; query errors skip the step.
+
+This is heuristic detection: an unknown or adapterless VPN can be missed, and a client that leaves its adapter Up with an IP address while disconnected can cause a false VPN detection. Under SYSTEM, per-user VPN profiles have limited visibility; machine-wide adapter checks help but do not guarantee detection of every tunnel.
+
+Keep the existing space condition on **Cache Extra Content**. Applying the VPN condition to a parent download group lets both gates apply without replacing the space check. This optional condition is not shown in the screenshots.
 
 ## Expected results and troubleshooting
 
