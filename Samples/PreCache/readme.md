@@ -144,17 +144,18 @@ Change `$minimumVolumeSize` and `$minimumReclaimableSpace` near the top of [Cond
 
 ## Optional: skip downloads while on VPN
 
-Use [ConditionNotOnVPN.ps1](./ConditionNotOnVPN.ps1) as a PowerShell condition on the download group or individual steps:
+Run [CreateTSVarIsOnVPN.ps1](./CreateTSVarIsOnVPN.ps1) as a normal script step to populate the DeployR task sequence variable `IsOnVPN`. Use that variable in a condition query on subsequent steps or groups; do not paste the script into a condition's Script editor.
 
-1. Paste the script into the chosen step or group's **Options > Conditions > Script** editor.
+1. Add a **Run PowerShell script** step before the download group or individual steps and paste the script into its **Script** editor. Run it inside a DeployR task sequence with `DeployR.Utility` available.
 2. Add any custom adapter names or description patterns to `$CustomVpnAdapterPatterns` near the top. Wildcards are supported, for example `'*Contoso Tunnel*'`.
-3. Test with your VPN connected and disconnected, including when DeployR runs as SYSTEM.
+3. In the download group or individual step's **Options > Conditions**, add a task sequence variable condition query: variable `IsOnVPN`, operator **equals**, value `False`. This allows downloads only when off VPN. Use `True` instead for steps that should run only on VPN.
+4. Test with your VPN connected and disconnected, including when DeployR runs as SYSTEM. Rerun the detection step before later decisions if connectivity may have changed.
 
-The script returns `$false` when a connected Windows VPN profile or an active matching VPN adapter is detected; otherwise it returns `$true`. It checks common Windows, Cisco, GlobalProtect, Fortinet, WireGuard, OpenVPN, SonicWall, Ivanti/Pulse, Citrix, Check Point, Zscaler, and other adapter names. Adapter checks require an **Up** adapter with a usable IP address, not just an installed VPN client. Full Windows with the VpnClient, NetAdapter, and NetTCPIP modules is required; query errors skip the step.
+The script sets `IsOnVPN` to `True` when a connected Windows VPN profile or an active matching VPN adapter is detected; otherwise it sets it to `False`. It does not return a Boolean on the success pipeline. It checks common Windows, Cisco, GlobalProtect, Fortinet, WireGuard, OpenVPN, SonicWall, Ivanti/Pulse, Citrix, Check Point, Zscaler, and other adapter names. Adapter checks require an **Up** adapter with a usable IP address, not just an installed VPN client. Full Windows with the VpnClient, NetAdapter, and NetTCPIP modules is required. Query or variable-write errors fail the script; do not enable continue-on-error on the detection step, since a previous variable value could otherwise be used.
 
 This is heuristic detection: an unknown or adapterless VPN can be missed, and a client that leaves its adapter Up with an IP address while disconnected can cause a false VPN detection. Under SYSTEM, per-user VPN profiles have limited visibility; machine-wide adapter checks help but do not guarantee detection of every tunnel.
 
-Keep the existing space condition on **Cache Extra Content**. Applying the VPN condition to a parent download group lets both gates apply without replacing the space check. This optional condition is not shown in the screenshots.
+Keep the existing space condition on **Cache Extra Content**. Applying the `IsOnVPN` variable condition query to a parent download group lets both gates apply without replacing the space check. Run the variable-creation step before that group, not inside it, so the variable exists when the group's condition is evaluated. This optional condition is not shown in the screenshots.
 
 ## Expected results and troubleshooting
 
