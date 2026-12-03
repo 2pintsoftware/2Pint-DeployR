@@ -1,311 +1,478 @@
+# Copied on 2026-12-03 from:
+# C:\Program Files\2Pint Software\DeployR\Client\content\11111111-0000-0000-0000-000000000001\1\WindowsGather.ps1
+# This is a point-in-time copy. The version shipped with DeployR may be newer
+# if you are viewing this after the copy date.
+#
 # WindowsGather
-# 
-# Based on the PSDGather module LocalOnly logic, see https://github.com/FriendsOfMDT/PSD/blob/master/Scripts/PSDGather.psm1.  
+#
+# Based on the PSDGather module LocalOnly logic, see https://github.com/FriendsOfMDT/PSD/blob/master/Scripts/PSDGather.psm1.
 # Due to differences in how DeployR handles things, this was converted to a standalone script.
+#
+# A failure here stops the client shell before the task sequence starts, so each section
+# is run through Invoke-GatherSection: an error is logged as a warning and the remaining
+# sections still run.  "Stop" turns non-terminating errors (e.g. a missing WMI class)
+# into exceptions those sections can catch.
 
-#Build a hashtable for local info
-$LocalInfo = @{}
+$ErrorActionPreference = "Stop"
 
-$LocalInfo['IsServerCoreOS'] = "False"
-$LocalInfo['IsServerOS'] = "False"
+# Don't let a stuck WMI provider hang the gather indefinitely
+$PSDefaultParameterValues['Get-CimInstance:OperationTimeoutSec'] = 60
+
+# Run one gather section, logging any failure instead of ending the script.  The section
+# runs in this function's scope: a value needed later must be set with $script:
+function Invoke-GatherSection {
+	param(
+		[string] $Name,
+		[scriptblock] $Section
+	)
+	try {
+		. $Section
+	}
+	catch {
+		Write-Warning "Gather: unable to gather $($Name): $($_.Exception.Message)"
+	}
+}
+
+$tsenv:IsServerCoreOS = "False"
+$tsenv:IsServerOS = "False"
 
 # Look up OS details
-Get-CimInstance -ClassName Win32_OperatingSystem -Property Version, BuildNumber, OperatingSystemSKU | ForEach-Object { $LocalInfo['OSCurrentVersion'] = $_.Version; $LocalInfo['OSCurrentBuild'] = $_.BuildNumber; $sku = $_.OperatingSystemSKU }
-if (Test-Path HKLM:System\CurrentControlSet\Control\MiniNT) {
-	$LocalInfo['OSVersion'] = "WinPE"
-}
-else {
-	$LocalInfo['OSVersion'] = "Other"
-	if (!(Test-Path -Path "$env:WINDIR\Explorer.exe")) {
-		$LocalInfo['IsServerCoreOS'] = "True"
+$sku = $null
+Invoke-GatherSection "OS details" {
+	Get-CimInstance -ClassName Win32_OperatingSystem -Property Version, BuildNumber, OperatingSystemSKU | ForEach-Object { $tsenv:OSCurrentVersion = $_.Version; $tsenv:OSCurrentBuild = $_.BuildNumber; $script:sku = $_.OperatingSystemSKU }
+	if (Test-Path HKLM:System\CurrentControlSet\Control\MiniNT) {
+		$tsenv:OSVersion = "WinPE"
 	}
-	if (Test-Path -Path HKLM:\System\CurrentControlSet\Control\ProductOptions) {
-		$productType = (Get-ItemProperty -Path HKLM:\System\CurrentControlSet\Control\ProductOptions).ProductType
-		if ($productType -eq "ServerNT" -or $productType -eq "LanmanNT") {
-			$LocalInfo['IsServerOS'] = "True"
+	else {
+		$tsenv:OSVersion = "Other"
+		if (!(Test-Path -Path "$env:WINDIR\Explorer.exe")) {
+			$tsenv:IsServerCoreOS = "True"
+		}
+		if (Test-Path -Path HKLM:\System\CurrentControlSet\Control\ProductOptions) {
+			$productType = (Get-ItemProperty -Path HKLM:\System\CurrentControlSet\Control\ProductOptions).ProductType
+			if ($productType -eq "ServerNT" -or $productType -eq "LanmanNT") {
+				$tsenv:IsServerOS = "True"
+			}
 		}
 	}
 }
 
 # Look up network details
-$ipList = @()
-$macList = @()
-$gwList = @()
-Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "IPEnabled = 1" | ForEach-Object {
-	$_.IPAddress | ForEach-Object { $ipList += $_ }
-	$_.MacAddress | ForEach-Object { $macList += $_ }
-	if ($_.DefaultIPGateway) {
-		$_.DefaultIPGateway | ForEach-Object { $gwList += $_ }
+Invoke-GatherSection "network details" {
+	$ipList = @()
+	$macList = @()
+	$gwList = @()
+	Get-CimInstance -ClassName Win32_NetworkAdapterConfiguration -Filter "IPEnabled = 1" | ForEach-Object {
+		$_.IPAddress | ForEach-Object { $ipList += $_ }
+		$_.MacAddress | ForEach-Object { $macList += $_ }
+		if ($_.DefaultIPGateway) {
+			$_.DefaultIPGateway | ForEach-Object { $gwList += $_ }
+		}
 	}
+	$tsenvlist:IPAddress = $ipList
+	$tsenvlist:MacAddress = $macList
+	$tsenvlist:DefaultGateway = $gwList
 }
-$LocalInfo['IPAddress'] = $ipList
-$LocalInfo['MacAddress'] = $macList
-$LocalInfo['DefaultGateway'] = $gwList
 
 # Look up asset information
-$LocalInfo['IsDesktop'] = "False"
-$LocalInfo['IsLaptop'] = "False"
-$LocalInfo['IsServer'] = "False"
-$LocalInfo['IsSFF'] = "False"
-$LocalInfo['IsTablet'] = "False"
-Get-CimInstance -ClassName Win32_SystemEnclosure | ForEach-Object {
-	$LocalInfo['AssetTag'] = "$($_.SMBIOSAssetTag)".Trim()
-	if ($_.ChassisTypes[0] -in "8", "9", "10", "11", "12", "14", "18", "21") { $LocalInfo['IsLaptop'] = "True"; $LocalInfo['Chassis'] = "Laptop"}
-	if ($_.ChassisTypes[0] -in "3", "4", "5", "6", "7", "15", "16") { $LocalInfo['IsDesktop'] = "True"; $LocalInfo['Chassis'] = "Desktop"}
-	if ($_.ChassisTypes[0] -in "23") { $LocalInfo['IsServer'] = "True"; $LocalInfo['Chassis'] = "Server"}
-	if ($_.ChassisTypes[0] -in "34", "35", "36") { $LocalInfo['IsSFF'] = "True"; $LocalInfo['Chassis'] = "Small Form Factor"}
-	if ($_.ChassisTypes[0] -in "13", "31", "32", "30") {$LocalInfo['IsTablet'] = "True"; $LocalInfo['Chassis'] = "Tablet"}
+
+# SMBIOS chassis types (Win32_SystemEnclosure.ChassisTypes) for each chassis category
+$chassisCategories = @{
+	3 = "Desktop"; 4 = "Desktop"; 5 = "Desktop"; 6 = "Desktop"; 7 = "Desktop"; 15 = "Desktop"; 16 = "Desktop"; 24 = "Desktop"
+	8 = "Laptop"; 9 = "Laptop"; 10 = "Laptop"; 11 = "Laptop"; 14 = "Laptop"; 18 = "Laptop"
+	13 = "Tablet"; 30 = "Tablet"; 31 = "Tablet"; 32 = "Tablet"
+	17 = "Server"; 23 = "Server"; 28 = "Server"; 29 = "Server"
+	34 = "Small Form Factor"; 35 = "Small Form Factor"; 36 = "Small Form Factor"
 }
 
-Get-CimInstance -ClassName Win32_BIOS | ForEach-Object {
-	$LocalInfo['SerialNumber'] =  "$($_.SerialNumber)".Trim()
+# Enclosures of these types are a docking station (12) or a peripheral chassis (21)
+# attached to the device, not the device itself, so like MDT's ZTIGather, they are
+# ignored for both the chassis category and the asset tag
+$dockChassisTypes = @(12, 21)
+
+# Each variable is written once, after the lookup, so the defaults below are what is
+# reported when the chassis type is unknown or the lookup fails
+$assetTag = $null
+$chassis = $null
+Invoke-GatherSection "chassis details" {
+	Get-CimInstance -ClassName Win32_SystemEnclosure | ForEach-Object {
+		# Some firmware reports no chassis types at all
+		$chassisType = @($_.ChassisTypes)[0]
+		if ($null -ne $chassisType -and [int] $chassisType -in $dockChassisTypes) {
+			return
+		}
+		$script:assetTag = "$($_.SMBIOSAssetTag)".Trim()
+		if ($null -ne $chassisType -and $chassisCategories.ContainsKey([int] $chassisType)) {
+			$script:chassis = $chassisCategories[[int] $chassisType]
+		}
+	}
+}
+if ($null -ne $assetTag) {
+	$tsenv:AssetTag = $assetTag
+}
+if ($chassis) {
+	$tsenv:Chassis = $chassis
+}
+$tsenv:IsDesktop = if ($chassis -eq "Desktop") { "True" } else { "False" }
+$tsenv:IsLaptop = if ($chassis -eq "Laptop") { "True" } else { "False" }
+$tsenv:IsServer = if ($chassis -eq "Server") { "True" } else { "False" }
+$tsenv:IsSFF = if ($chassis -eq "Small Form Factor") { "True" } else { "False" }
+$tsenv:IsTablet = if ($chassis -eq "Tablet") { "True" } else { "False" }
+
+Invoke-GatherSection "BIOS details" {
+	Get-CimInstance -ClassName Win32_BIOS | ForEach-Object {
+		$tsenv:SerialNumber = "$($_.SerialNumber)".Trim()
+	}
 }
 
 if ($env:PROCESSOR_ARCHITEW6432) {
 	if ($env:PROCESSOR_ARCHITEW6432 -eq "AMD64") {
-		$LocalInfo['Architecture'] = "x64"
+		$tsenv:Architecture = "x64"
 	}
 	else {
-		$LocalInfo['Architecture'] = $env:PROCESSOR_ARCHITEW6432.ToUpper()
+		$tsenv:Architecture = $env:PROCESSOR_ARCHITEW6432.ToUpper()
 	}
 }
 else {
 	if ($env:PROCESSOR_ARCHITECTURE -eq "AMD64") {
-		$LocalInfo['Architecture'] = "x64"
+		$tsenv:Architecture = "x64"
 	}
 	else {
-		$LocalInfo['Architecture'] = $env:PROCESSOR_ARCHITECTURE.ToUpper()
+		$tsenv:Architecture = "$env:PROCESSOR_ARCHITECTURE".ToUpper()
 	}
 }
 
-Get-CimInstance -ClassName Win32_Processor -Property MaxClockSpeed,SecondLevelAddressTranslationExtensions | ForEach-Object {
-	$LocalInfo['ProcessorSpeed'] = $_.MaxClockSpeed
-	$LocalInfo['SupportsSLAT'] = $_.SecondLevelAddressTranslationExtensions
+Invoke-GatherSection "processor details" {
+	Get-CimInstance -ClassName Win32_Processor -Property MaxClockSpeed,SecondLevelAddressTranslationExtensions | ForEach-Object {
+		$tsenv:ProcessorSpeed = $_.MaxClockSpeed
+		$tsenv:SupportsSLAT = $_.SecondLevelAddressTranslationExtensions
+	}
 }
 
 # TODO: Capable architecture
 
-Get-CimInstance -ClassName Win32_ComputerSystem | ForEach-Object {
-	$LocalInfo['Manufacturer'] = "$($_.Manufacturer)".Trim()
-	$LocalInfo['Make'] = "$($_.Manufacturer)".Trim()
-	$LocalInfo['Model'] = "$($_.Model)".Trim()
-	$LocalInfo['Memory'] = [int] ($_.TotalPhysicalMemory / 1024 / 1024)
+# The values below are also kept in script variables: the make, model and system aliases
+# are built from them, and each $tsenv: read is a request to the client engine (and
+# querying WMI again costs more)
+$make = ""
+$model = ""
+$csModel = ""
+$product = ""
+$baseBoardSku = ""
+$cspVersion = ""
+$systemSku = ""
+$systemVersion = ""
+$baseBoardProduct = ""
+
+Invoke-GatherSection "computer system details" {
+	Get-CimInstance -ClassName Win32_ComputerSystem | ForEach-Object {
+		$script:make = "$($_.Manufacturer)".Trim()
+		$script:csModel = "$($_.Model)".Trim()
+		$script:model = $script:csModel
+		$tsenv:Memory = [int] ($_.TotalPhysicalMemory / 1024 / 1024)
+	}
 }
 
-if ($LocalInfo['Make'] -eq "") {
-	$Make = "$(Get-CimInstance -ClassName Win32_BaseBoard | Select-Object -ExpandProperty Manufacturer)".Trim()
-	$LocalInfo['Make'] = $Make
-	$LocalInfo['Manufacturer'] = $Make
+Invoke-GatherSection "base board details" {
+	Get-CimInstance -ClassName Win32_BaseBoard | ForEach-Object {
+		$script:product = "$($_.Product)".Trim()
+		$script:baseBoardSku = "$($_.SKU)".Trim()
+		if ($script:make -eq "") {
+			$script:make = "$($_.Manufacturer)".Trim()
+		}
+		if ($script:model -eq "") {
+			$script:model = $script:product
+		}
+	}
+	$tsenv:Product = $script:product
 }
 
-if ($LocalInfo['Model'] -eq "") {
-	$LocalInfo['Model'] = "$(Get-CimInstance -ClassName Win32_BaseBoard | Select-Object -ExpandProperty Product)".Trim()
+# Written after the base board section, which fills in a missing make or model
+$tsenv:Manufacturer = $make
+$tsenv:Make = $make
+$tsenv:Model = $model
+
+Invoke-GatherSection "computer system product details" {
+	Get-CimInstance -ClassName Win32_ComputerSystemProduct | ForEach-Object {
+		$tsenv:UUID = "$($_.UUID)".Trim()
+		$script:cspVersion = "$($_.Version)".Trim()
+		$tsenv:CSPVersion = $script:cspVersion
+	}
 }
 
-Get-CimInstance -ClassName Win32_ComputerSystemProduct | ForEach-Object {
-	$LocalInfo['UUID'] = "$($_.UUID)".Trim()
-	$LocalInfo['CSPVersion'] = "$($_.Version)".Trim()
+Invoke-GatherSection "system information" {
+	Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\WMI -Property BaseBoardProduct, SystemSku, SystemVersion | ForEach-Object {
+		$script:baseBoardProduct = "$($_.BaseBoardProduct)".Trim()
+		$script:systemSku = "$($_.SystemSku)".Trim()
+		$script:systemVersion = "$($_.SystemVersion)".Trim()
+		$tsenv:BaseBoardProduct = $script:baseBoardProduct
+		$tsenv:SystemSku = $script:systemSku
+	}
 }
 
-Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\WMI | ForEach-Object {
-	$LocalInfo['BaseBoardProduct'] = "$($_.BaseBoardProduct)".Trim()
-	$LocalInfo['SystemSku'] = "$($_.SystemSku)".Trim()
-}
-
-Get-CimInstance -ClassName Win32_BaseBoard | ForEach-Object {
-	$LocalInfo['Product'] = "$($_.Product)".Trim()
-}
-
-# UEFI
+# UEFI: Get-SecureBootUEFI fails on BIOS systems, but also when the SecureBoot module is
+# missing (WinPE without the cmdlets) or access is denied, so when it fails, check the
+# firmware type that Windows (firmware_type) or Windows PE (PEFirmwareType) reports
+$isUEFI = $false
 try {
 	Get-SecureBootUEFI -Name SetupMode | Out-Null
-	$LocalInfo['IsUEFI'] = "True"
-	$LocalInfo['SetupMode'] = "UEFI"
+	$isUEFI = $true
 }
 catch {
-	$LocalInfo['IsUEFI'] = "False"
-	$LocalInfo['SetupMode'] = "BIOS"
+	if ($env:firmware_type) {
+		$isUEFI = $env:firmware_type -eq "UEFI"
+	}
+	else {
+		try {
+			$isUEFI = (Get-ItemProperty -Path HKLM:\System\CurrentControlSet\Control -Name PEFirmwareType).PEFirmwareType -eq 2
+		}
+		catch {
+			$isUEFI = $false
+		}
+	}
+}
+if ($isUEFI) {
+	$tsenv:IsUEFI = "True"
+	$tsenv:SetupMode = "UEFI"
+}
+else {
+	$tsenv:IsUEFI = "False"
+	$tsenv:SetupMode = "BIOS"
 }
 
 # TEST: Battery
-$bFoundAC = $false
-$bOnBattery = $false
-$bFoundBattery = $false
-foreach ($Battery in (Get-CimInstance -ClassName Win32_Battery)) {
-	$bFoundBattery = $true
-	if ($Battery.BatteryStatus -eq "2") {
-		$bFoundAC = $true
+$tsenv:IsOnBattery = $false
+Invoke-GatherSection "battery details" {
+	$bFoundAC = $false
+	$bFoundBattery = $false
+	foreach ($Battery in (Get-CimInstance -ClassName Win32_Battery)) {
+		$bFoundBattery = $true
+		if ($Battery.BatteryStatus -eq "2") {
+			$bFoundAC = $true
+		}
 	}
-}
-If ($bFoundBattery -and !$bFoundAC) {
-	$LocalInfo['IsOnBattery'] = $true
+	If ($bFoundBattery -and !$bFoundAC) {
+		$tsenv:IsOnBattery = $true
+	} else {
+		$tsenv:IsOnBattery = $false
+	}
 }
 
 #https://docs.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getproductinfo
 switch ($sku)
 {
-	0       {$LocalInfo['OSSku']="Undefined";break}
-	1       {$LocalInfo['OSSku']="Ultimate Edition";break}
-	2       {$LocalInfo['OSSku']="Home Basic Edition";break}
-	3       {$LocalInfo['OSSku']="Home Basic Premium Edition";break}
-	4       {$LocalInfo['OSSku']="Enterprise Edition";break}
-	5       {$LocalInfo['OSSku']="Home Basic N Edition";break}
-	6       {$LocalInfo['OSSku']="Business Edition";break}
-	7       {$LocalInfo['OSSku']="Standard Server Edition";break}
-	8       {$LocalInfo['OSSku']="Datacenter Server Edition";break}
-	9       {$LocalInfo['OSSku']="Small Business Server Edition";break}
-	10      {$LocalInfo['OSSku']="Enterprise Server Edition";break}
-	11      {$LocalInfo['OSSku']="Web Server";break}
-	12      {$LocalInfo['OSSku']="Datacenter Server Core Edition";break}
-	13      {$LocalInfo['OSSku']="Standard Server Core Edition";break}
-	14      {$LocalInfo['OSSku']="Enterprise Server Core Edition";break}
-	15      {$LocalInfo['OSSku']="Storage Server Standard";break}
-	16      {$LocalInfo['OSSku']="Storage Server Workgroup";break}
-	17      {$LocalInfo['OSSku']="Storage Server Enterprise";break}
-	18      {$LocalInfo['OSSku']="Windows Essential Server Solutions";break}
-	19      {$LocalInfo['OSSku']="Small Business Server Premium";break}
-	20      {$LocalInfo['OSSku']="Storage Express Server Edition";break}
-	21      {$LocalInfo['OSSku']="Server Foundation";break}
-	22      {$LocalInfo['OSSku']="Storage Workgroup Server Edition";break}
-	23      {$LocalInfo['OSSku']="Windows Essential Server Solutions";break}
-	24      {$LocalInfo['OSSku']="Server For Small Business Edition";break}
-	25      {$LocalInfo['OSSku']="Small Business Server Premium Edition";break}
-	30      {$LocalInfo['OSSku']="Pro Edition";break}
-	40      {$LocalInfo['OSSku']="Server Hyper Core V";break}
-	48		{$LocalInfo['OSSku']="Enterprise Edition";break}
-	50      {$LocalInfo['OSSku']="Datacenter Server Edition";break}
-	54      {$LocalInfo['OSSku']="Enterpise N Edition";break}
-	62      {$LocalInfo['OSSku']="Home N Edition";break}
-	65      {$LocalInfo['OSSku']="Home Edition";break}
-	68      {$LocalInfo['OSSku']="Mobile Edition";break}
-	79		{$LocalInfo['OSSku']="Education Edition";break}
-	81		{$LocalInfo['OSSku']="Enterprise 2015 LTSB";break}
-	82		{$LocalInfo['OSSku']="Enterprise 2015 N LTSB";break}
-	85		{$LocalInfo['OSSku']="Mobile Enterprise";break}
-	default {$LocalInfo['OSSku']="Not Supported";break}
+	0       {$tsenv:OSSku ="Undefined";break}
+	1       {$tsenv:OSSku ="Ultimate Edition";break}
+	2       {$tsenv:OSSku ="Home Basic Edition";break}
+	3       {$tsenv:OSSku ="Home Basic Premium Edition";break}
+	4       {$tsenv:OSSku ="Enterprise Edition";break}
+	5       {$tsenv:OSSku ="Home Basic N Edition";break}
+	6       {$tsenv:OSSku ="Business Edition";break}
+	7       {$tsenv:OSSku ="Standard Server Edition";break}
+	8       {$tsenv:OSSku ="Datacenter Server Edition";break}
+	9       {$tsenv:OSSku ="Small Business Server Edition";break}
+	10      {$tsenv:OSSku ="Enterprise Server Edition";break}
+	11      {$tsenv:OSSku ="Web Server";break}
+	12      {$tsenv:OSSku ="Datacenter Server Core Edition";break}
+	13      {$tsenv:OSSku ="Standard Server Core Edition";break}
+	14      {$tsenv:OSSku ="Enterprise Server Core Edition";break}
+	15      {$tsenv:OSSku ="Storage Server Standard";break}
+	16      {$tsenv:OSSku ="Storage Server Workgroup";break}
+	17      {$tsenv:OSSku ="Storage Server Enterprise";break}
+	18      {$tsenv:OSSku ="Windows Essential Server Solutions";break}
+	19      {$tsenv:OSSku ="Small Business Server Premium";break}
+	20      {$tsenv:OSSku ="Storage Express Server Edition";break}
+	21      {$tsenv:OSSku ="Server Foundation";break}
+	22      {$tsenv:OSSku ="Storage Workgroup Server Edition";break}
+	23      {$tsenv:OSSku ="Windows Essential Server Solutions";break}
+	24      {$tsenv:OSSku ="Server For Small Business Edition";break}
+	25      {$tsenv:OSSku ="Small Business Server Premium Edition";break}
+	30      {$tsenv:OSSku ="Pro Edition";break}
+	40      {$tsenv:OSSku ="Server Hyper Core V";break}
+	48		{$tsenv:OSSku ="Enterprise Edition";break}
+	50      {$tsenv:OSSku ="Datacenter Server Edition";break}
+	54      {$tsenv:OSSku ="Enterpise N Edition";break}
+	62      {$tsenv:OSSku ="Home N Edition";break}
+	65      {$tsenv:OSSku ="Home Edition";break}
+	68      {$tsenv:OSSku ="Mobile Edition";break}
+	79		{$tsenv:OSSku ="Education Edition";break}
+	81		{$tsenv:OSSku ="Enterprise 2015 LTSB";break}
+	82		{$tsenv:OSSku ="Enterprise 2015 N LTSB";break}
+	85		{$tsenv:OSSku ="Mobile Enterprise";break}
+	default {$tsenv:OSSku ="Not Supported";break}
 }
 
 # TODO: GetCurrentOSInfo
 
 # TODO: BitLocker
 
-# Generate ModelAlias, MakeAlias and SystemAlias
-$LocalInfo['IsVM'] = "False"
-Switch -Wildcard ($LocalInfo['Make']) {
-	"*Microsoft*" {
-		$LocalInfo['MakeAlias'] = "Microsoft"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = Get-CimInstance -ClassName MS_SystemInformation -Namespace root\wmi | Select-Object -ExpandProperty SystemSKU
-		# Logic for Hyper-V Testing
-		If ($LocalInfo['ModelAlias'] -eq "Virtual Machine") {
-			$LocalInfo['SystemAlias'] = Get-CimInstance -ClassName MS_SystemInformation -Namespace root\wmi | Select-Object -ExpandProperty SystemVersion
-			if ([string]::IsNullOrEmpty($LocalInfo['SystemAlias']))
-			{
-				$LocalInfo['SystemAlias'] = $LocalInfo['ModelAlias']
+# Generate ModelAlias, MakeAlias and SystemAlias, from the values gathered above
+
+# For a manufacturer with no specific logic below (or a value that logic leaves blank),
+# use the gathered values, so that the aliases are still meaningful.  "NA" is only used
+# when nothing was gathered at all.
+$defaultSystem = $systemSku
+if ([string]::IsNullOrWhiteSpace($defaultSystem)) { $defaultSystem = $product }
+if ([string]::IsNullOrWhiteSpace($defaultSystem)) { $defaultSystem = $model }
+
+$makeAlias = ""
+$modelAlias = ""
+$systemAlias = ""
+$isVM = "False"
+try {
+	# Each branch ends with break: a switch runs every clause that matches, not just the first
+	Switch -Wildcard ($make) {
+		"*Microsoft*" {
+			$makeAlias = "Microsoft"
+			$modelAlias = $csModel
+			$systemAlias = $systemSku
+			# Logic for Hyper-V Testing
+			If ($modelAlias -eq "Virtual Machine") {
+				$systemAlias = $systemVersion
+				if ([string]::IsNullOrEmpty($systemAlias))
+				{
+					$systemAlias = $modelAlias
+				}
+				$isVM = "True"
 			}
-			$LocalInfo['IsVM'] = "True"
+			break
+		}
+		"*HP*" {
+			$makeAlias = "HP"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardProduct
+			break
+		}
+		"*VMWare*" {
+			$makeAlias = "VMWare"
+			# $modelAlias = $csModel # Default, sets alias to same as model
+			# $modelAlias = $csModel.replace(",","_") # Remove the "," and replace with "_"
+			$modelAlias = $csModel.replace(" ","_").replace(",","_") # Remove the "," and replace with "_", Remove the " " and replace with "_"
+
+			# DeployR: The MS_SystemInformation value is 0000000000000001, which isn't useful.  Just hard-code the value.
+			#$systemAlias = $systemSku
+			$systemAlias = "VMWare"
+			$isVM = "True"
+			break
+		}
+		"*QEMU*" {
+			$makeAlias = "QEMU"
+			$modelAlias = $csModel
+			$systemAlias = "QEMU"
+			$isVM = "True"
+			break
+		}
+		"*Innotek*" {
+			$makeAlias = "Innotek"
+			$modelAlias = $csModel
+			$systemAlias = $systemSku
+			$isVM = "True"
+			break
+		}
+		"*Hewlett-Packard*" {
+			$makeAlias = "HP"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardProduct
+			break
+		}
+		"*Dell*" {
+			$makeAlias = "Dell"
+			$modelAlias = $csModel
+			$systemAlias = $systemSku
+			break
+		}
+		"*Lenovo*" {
+			$makeAlias = "Lenovo"
+			$modelAlias = $cspVersion
+			$systemAlias = $csModel.Substring(0, [Math]::Min(4, $csModel.Length))
+			break
+		}
+		"*Intel(R) Client Systems*" {
+			$makeAlias = "Intel(R) Client Systems"
+			$modelAlias = $cspVersion
+			$systemAlias = $csModel
+			$iIndex = $systemAlias.IndexOf("i")
+			if ($iIndex -gt 0) {
+				$systemAlias = $systemAlias.SubString(0, $iIndex).Trim()
+			}
+			break
+		}
+		"*Panasonic*" {
+			$makeAlias = "Panasonic"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardProduct
+			break
+		}
+		"*Viglen*" {
+			$makeAlias = "Viglen"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardSku
+			break
+		}
+		"*AZW*" {
+			$makeAlias = "AZW"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardProduct
+			break
+		}
+		"*Fujitsu*" {
+			$makeAlias = "Fujitsu"
+			$modelAlias = $csModel
+			$systemAlias = $baseBoardSku
+			break
+		}
+		"*Acer*" {
+			$makeAlias = "Acer"
+			$modelAlias = $csModel
+			$systemAlias = $modelAlias
+			break
+		}
+		"*NewLine*" {
+			$makeAlias = "NewLine"
+			$modelAlias = $csModel
+			$systemAlias = $systemSku.Substring(0, [Math]::Min(7, $systemSku.Length))
+			break
+		}
+		# Closing for switch block
+	}
+}
+catch {
+	Write-Warning "Gather: unable to generate the make, model and system aliases, using the gathered values: $($_.Exception.Message)"
+}
+if ([string]::IsNullOrWhiteSpace($makeAlias)) { $makeAlias = $make }
+if ([string]::IsNullOrWhiteSpace($modelAlias)) { $modelAlias = $model }
+if ([string]::IsNullOrWhiteSpace($systemAlias)) { $systemAlias = $defaultSystem }
+$tsenv:MakeAlias = if ([string]::IsNullOrWhiteSpace($makeAlias)) { "NA" } else { $makeAlias }
+$tsenv:ModelAlias = if ([string]::IsNullOrWhiteSpace($modelAlias)) { "NA" } else { $modelAlias }
+$tsenv:SystemAlias = if ([string]::IsNullOrWhiteSpace($systemAlias)) { "NA" } else { $systemAlias }
+$tsenv:IsVM = $isVM
+
+# Get Hyper-V KVP values if available.  The value names are read from the registry key
+# itself (not Get-ItemProperty, which adds PS* properties of its own) and written with
+# -LiteralPath, since the host chooses the External names and they may contain wildcard
+# characters such as [ or ].
+function Copy-KvpValues {
+	param(
+		[string] $KeyPath,
+		[string[]] $Names
+	)
+	if (Test-Path -LiteralPath $KeyPath) {
+		$key = Get-Item -LiteralPath $KeyPath
+		foreach ($name in $key.GetValueNames()) {
+			if ([string]::IsNullOrEmpty($name)) { continue }
+			if ($Names -and $name -notin $Names) { continue }
+			try {
+				Set-Item -LiteralPath "tsenv:$name" -Value $key.GetValue($name)
+			}
+			catch {
+				Write-Warning "Gather: unable to set the Hyper-V KVP value $($name): $($_.Exception.Message)"
+			}
 		}
 	}
-	"*HP*" {
-		$LocalInfo['MakeAlias'] = "HP"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\wmi).BaseBoardProduct)".Trim()
-	}
-	"*VMWare*" {
-		$LocalInfo['MakeAlias'] = "VMWare"
-		# $LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim() # Default, sets alias to same as model
-		# $LocalInfo['ModelAlias'] = ("$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()).replace(",","_") # Remove the "," and replace with "_"
-		$LocalInfo['ModelAlias'] = ("$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()).replace(" ","_").replace(",","_") # Remove the "," and replace with "_", Remove the " " and replace with "_"
-
-		# DeployR: The MS_SystemInformation value is 0000000000000001, which isn't useful.  Just hard-code the value.
-		#$LocalInfo['SystemAlias'] = Get-CimInstance -ClassName MS_SystemInformation -Namespace root\wmi | Select-Object -ExpandProperty SystemSKU
-		$LocalInfo['SystemAlias'] = "VMWare"
-		$LocalInfo['IsVM'] = "True"
-	}
-	"*QEMU*" {
-		$LocalInfo['MakeAlias'] = "QEMU"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = Get-CimInstance -ClassName MS_SystemInformation -Namespace root\wmi | Select-Object -ExpandProperty SystemSKU
-		$LocalInfo['IsVM'] = "True"
-	}
-	"*Innotek*" {
-		$LocalInfo['MakeAlias'] = "Innotek"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = Get-CimInstance -ClassName MS_SystemInformation -Namespace root\wmi | Select-Object -ExpandProperty SystemSKU
-		$LocalInfo['IsVM'] = "True"
-	}
-	"*Hewlett-Packard*" {
-		$LocalInfo['MakeAlias'] = "HP"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\wmi).BaseBoardProduct)".Trim()
-	}
-	"*Dell*" {
-		$LocalInfo['MakeAlias'] = "Dell"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\wmi ).SystemSku)".Trim()
-	}
-	"*Lenovo*" {
-		$LocalInfo['MakeAlias'] = "Lenovo"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object -ExpandProperty Version)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model).SubString(0, 4))".Trim()
-	}
-	"*Intel(R) Client Systems*" {
-		$LocalInfo['MakeAlias'] = "Intel(R) Client Systems"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object -ExpandProperty Version)".Trim()
-		$LocalInfo['SystemAlias'] = ("$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim())
-		$LocalInfo['SystemAlias'] = "$($LocalInfo['SystemAlias'].SubString(0, $LocalInfo['SystemAlias'].IndexOf("i")))".Trim()
-	}
-	"*Panasonic*" {
-		$LocalInfo['MakeAlias'] = "Panasonic Corporation"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\wmi ).BaseBoardProduct)".Trim()
-	}
-	"*Viglen*" {
-		$LocalInfo['MakeAlias'] = "Viglen"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$(Get-CimInstance -ClassName Win32_BaseBoard | Select-Object -ExpandProperty SKU)".Trim()
-	}
-	"*AZW*" {
-		$LocalInfo['MakeAlias'] = "AZW"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$((Get-CimInstance -ClassName MS_SystemInformation -NameSpace root\wmi ).BaseBoardProduct)".Trim()
-	}
-	"*Fujitsu*" {
-		$LocalInfo['MakeAlias'] = "Fujitsu"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = "$(Get-CimInstance -ClassName Win32_BaseBoard | Select-Object -ExpandProperty SKU)".Trim()
-	}
-	"*Acer*" {
-		$LocalInfo['MakeAlias'] = "Acer"
-		$LocalInfo['ModelAlias'] = "$(Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object -ExpandProperty Model)".Trim()
-		$LocalInfo['SystemAlias'] = $LocalInfo['ModelAlias']
-	}
-	Default {
-		$LocalInfo['MakeAlias'] = "NA"
-		$LocalInfo['ModelAlias'] = "NA"
-		$LocalInfo['SystemAlias'] = "NA"
-	}
-	# Closing for switch block
 }
-
-# Dump all items in hastable as TS VARs (Skipping for Testing outside DeployR, just return the hashtable)
-foreach ($i in $LocalInfo.GetEnumerator())
-{
-	# If value is null, skip and continue to next
-	If([string]::IsNullOrEmpty($i.Value)){
-		Continue
-	}
-
-	# Detemine is value is an array
-	# If it is add to $tenvlist instead
-	if ($i.Value -is [array])
-	{
-		#Write-Host "Value for $($i.Name) is an array, adding to tsenvlist instead of tsenv"
-		#Set-Item -Path tsenvlist:$($i.name) -Value $i.Value
-	} else {
-		#Write-Host "Setting TS Variable for $($i.Name) with value $($i.Value)"
-		#Set-Item -Path tsenv:$($i.name) -Value $i.Value
-	}
+Invoke-GatherSection "Hyper-V guest KVP values" {
+	Copy-KvpValues -KeyPath "HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" -Names @('PhysicalHostName', 'VirtualMachineId', 'VirtualMachineName')
 }
-#Updated for testing, just return the hashtable instead of setting TS Variables
-return $LocalInfo
+Invoke-GatherSection "Hyper-V external KVP values" {
+	Copy-KvpValues -KeyPath "HKLM:\SOFTWARE\Microsoft\Virtual Machine\External"
+}
