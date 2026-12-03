@@ -2,6 +2,7 @@
 # C:\Program Files\2Pint Software\DeployR\Client\content\11111111-0000-0000-0000-000000000001\1\WindowsGather.ps1
 # This is a point-in-time copy. The version shipped with DeployR may be newer
 # if you are viewing this after the copy date.
+# Modified on 2026-12-03 to log gathered task sequence variables at the end.
 #
 # WindowsGather
 #
@@ -463,6 +464,7 @@ function Copy-KvpValues {
 			if ($Names -and $name -notin $Names) { continue }
 			try {
 				Set-Item -LiteralPath "tsenv:$name" -Value $key.GetValue($name)
+				$script:copiedKvpVariablePaths.Add("tsenv:$name")
 			}
 			catch {
 				Write-Warning "Gather: unable to set the Hyper-V KVP value $($name): $($_.Exception.Message)"
@@ -470,9 +472,62 @@ function Copy-KvpValues {
 		}
 	}
 }
+$script:copiedKvpVariablePaths = [System.Collections.Generic.List[string]]::new()
 Invoke-GatherSection "Hyper-V guest KVP values" {
 	Copy-KvpValues -KeyPath "HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" -Names @('PhysicalHostName', 'VirtualMachineId', 'VirtualMachineName')
 }
 Invoke-GatherSection "Hyper-V external KVP values" {
 	Copy-KvpValues -KeyPath "HKLM:\SOFTWARE\Microsoft\Virtual Machine\External"
 }
+#===============================================================================================
+# CUSTOM SECTION, NOT PRESENT IN THE ORIGINAL SCRIPT
+
+#region Modified - Log gathered task sequence variables (2026-12-03)
+# Only report this gather's variables, not unrelated task sequence secrets.
+$gatheredVariablePaths = @(
+    'tsenv:Architecture'
+    'tsenv:AssetTag'
+    'tsenv:BaseBoardProduct'
+    'tsenv:Chassis'
+    'tsenv:CSPVersion'
+    'tsenvlist:DefaultGateway'
+    'tsenvlist:IPAddress'
+    'tsenv:IsDesktop'
+    'tsenv:IsLaptop'
+    'tsenv:IsOnBattery'
+    'tsenv:IsServer'
+    'tsenv:IsServerCoreOS'
+    'tsenv:IsServerOS'
+    'tsenv:IsSFF'
+    'tsenv:IsTablet'
+    'tsenv:IsUEFI'
+    'tsenv:IsVM'
+    'tsenvlist:MacAddress'
+    'tsenv:Make'
+    'tsenv:MakeAlias'
+    'tsenv:Manufacturer'
+    'tsenv:Memory'
+    'tsenv:Model'
+    'tsenv:ModelAlias'
+    'tsenv:OSCurrentBuild'
+    'tsenv:OSCurrentVersion'
+    'tsenv:OSSku'
+    'tsenv:OSVersion'
+    'tsenv:ProcessorSpeed'
+    'tsenv:Product'
+    'tsenv:SerialNumber'
+    'tsenv:SetupMode'
+    'tsenv:SupportsSLAT'
+    'tsenv:SystemAlias'
+    'tsenv:SystemSku'
+    'tsenv:UUID'
+) + $script:copiedKvpVariablePaths
+
+Write-Host '=== Modified: Gathered task sequence variables ==='
+foreach ($variablePath in ($gatheredVariablePaths | Sort-Object -Unique)) {
+    Invoke-GatherSection "logging $variablePath" {
+        $variable = Get-Item -LiteralPath $variablePath -ErrorAction Stop
+        Write-Host ("{0} = {1}" -f $variable.Name, (@($variable.Value) -join ', '))
+    }
+}
+#endregion
