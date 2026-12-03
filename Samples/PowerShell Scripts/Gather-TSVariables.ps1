@@ -2,19 +2,41 @@
 # C:\Program Files\2Pint Software\DeployR\Client\content\11111111-0000-0000-0000-000000000001\1\WindowsGather.ps1
 # This is a point-in-time copy. The version shipped with DeployR may be newer
 # if you are viewing this after the copy date.
-# Modified on 2026-12-03 to log gathered task sequence variables at the end.
-#
+# Modified on 2026-12-03 to run outside a task sequence, without DeployR:
+# - Replaced tsenv: and tsenvlist: writes with an in-memory hashtable.
+# - Kept network lists as arrays and Hyper-V KVP names as literal hashtable keys.
+# - Added a final report of successfully gathered values.
+# - Removed DeployR drive checks, provider reads/writes, and optional TS mode.
+
+
+###########################################################################################
 # WindowsGather
 #
 # Based on the PSDGather module LocalOnly logic, see https://github.com/FriendsOfMDT/PSD/blob/master/Scripts/PSDGather.psm1.
-# Due to differences in how DeployR handles things, this was converted to a standalone script.
+# The original was adapted for DeployR; this copy is now standalone.
 #
-# A failure here stops the client shell before the task sequence starts, so each section
-# is run through Invoke-GatherSection: an error is logged as a warning and the remaining
-# sections still run.  "Stop" turns non-terminating errors (e.g. a missing WMI class)
-# into exceptions those sections can catch.
+# Each gather section logs a warning on failure and lets the remaining sections run.
+# "Stop" turns non-terminating errors (e.g. a missing WMI class) into exceptions
+# those sections can catch.
 
+<#
+.SYNOPSIS
+    Gathers and displays Windows hardware and operating system variables.
+.DESCRIPTION
+    Runs outside a task sequence, keeping gathered values in memory and printing
+    them at the end. DeployR is not required and no task-sequence variables are
+    read or changed. Requires Windows and its CIM/registry interfaces.
+.EXAMPLE
+    .\Gather-TSVariables.ps1
+.NOTES
+    Author: Original DeployR/PSDGather attribution and source are retained above.
+    Created: Original creation date unknown; copied on 2026-12-03.
+    Change History:
+    2026-12-03 - Replaced DeployR variable access with an in-memory hashtable;
+                 added a final report and removed task-sequence-only code.
+#>
 $ErrorActionPreference = "Stop"
+$script:gatheredVariables = @{}
 
 # Don't let a stuck WMI provider hang the gather indefinitely
 $PSDefaultParameterValues['Get-CimInstance:OperationTimeoutSec'] = 60
@@ -34,25 +56,25 @@ function Invoke-GatherSection {
 	}
 }
 
-$tsenv:IsServerCoreOS = "False"
-$tsenv:IsServerOS = "False"
+$script:gatheredVariables['IsServerCoreOS'] = ("False")
+$script:gatheredVariables['IsServerOS'] = ("False")
 
 # Look up OS details
 $sku = $null
 Invoke-GatherSection "OS details" {
-	Get-CimInstance -ClassName Win32_OperatingSystem -Property Version, BuildNumber, OperatingSystemSKU | ForEach-Object { $tsenv:OSCurrentVersion = $_.Version; $tsenv:OSCurrentBuild = $_.BuildNumber; $script:sku = $_.OperatingSystemSKU }
+	Get-CimInstance -ClassName Win32_OperatingSystem -Property Version, BuildNumber, OperatingSystemSKU | ForEach-Object { $script:gatheredVariables['OSCurrentVersion'] = ($_.Version); $script:gatheredVariables['OSCurrentBuild'] = ($_.BuildNumber); $script:sku = $_.OperatingSystemSKU }
 	if (Test-Path HKLM:System\CurrentControlSet\Control\MiniNT) {
-		$tsenv:OSVersion = "WinPE"
+		$script:gatheredVariables['OSVersion'] = ("WinPE")
 	}
 	else {
-		$tsenv:OSVersion = "Other"
+		$script:gatheredVariables['OSVersion'] = ("Other")
 		if (!(Test-Path -Path "$env:WINDIR\Explorer.exe")) {
-			$tsenv:IsServerCoreOS = "True"
+			$script:gatheredVariables['IsServerCoreOS'] = ("True")
 		}
 		if (Test-Path -Path HKLM:\System\CurrentControlSet\Control\ProductOptions) {
 			$productType = (Get-ItemProperty -Path HKLM:\System\CurrentControlSet\Control\ProductOptions).ProductType
 			if ($productType -eq "ServerNT" -or $productType -eq "LanmanNT") {
-				$tsenv:IsServerOS = "True"
+				$script:gatheredVariables['IsServerOS'] = ("True")
 			}
 		}
 	}
@@ -70,9 +92,9 @@ Invoke-GatherSection "network details" {
 			$_.DefaultIPGateway | ForEach-Object { $gwList += $_ }
 		}
 	}
-	$tsenvlist:IPAddress = $ipList
-	$tsenvlist:MacAddress = $macList
-	$tsenvlist:DefaultGateway = $gwList
+	$script:gatheredVariables['IPAddress'] = ($ipList)
+	$script:gatheredVariables['MacAddress'] = ($macList)
+	$script:gatheredVariables['DefaultGateway'] = ($gwList)
 }
 
 # Look up asset information
@@ -109,52 +131,50 @@ Invoke-GatherSection "chassis details" {
 	}
 }
 if ($null -ne $assetTag) {
-	$tsenv:AssetTag = $assetTag
+	$script:gatheredVariables['AssetTag'] = ($assetTag)
 }
 if ($chassis) {
-	$tsenv:Chassis = $chassis
+	$script:gatheredVariables['Chassis'] = ($chassis)
 }
-$tsenv:IsDesktop = if ($chassis -eq "Desktop") { "True" } else { "False" }
-$tsenv:IsLaptop = if ($chassis -eq "Laptop") { "True" } else { "False" }
-$tsenv:IsServer = if ($chassis -eq "Server") { "True" } else { "False" }
-$tsenv:IsSFF = if ($chassis -eq "Small Form Factor") { "True" } else { "False" }
-$tsenv:IsTablet = if ($chassis -eq "Tablet") { "True" } else { "False" }
+$script:gatheredVariables['IsDesktop'] = $(if ($chassis -eq "Desktop") { "True" } else { "False" })
+$script:gatheredVariables['IsLaptop'] = $(if ($chassis -eq "Laptop") { "True" } else { "False" })
+$script:gatheredVariables['IsServer'] = $(if ($chassis -eq "Server") { "True" } else { "False" })
+$script:gatheredVariables['IsSFF'] = $(if ($chassis -eq "Small Form Factor") { "True" } else { "False" })
+$script:gatheredVariables['IsTablet'] = $(if ($chassis -eq "Tablet") { "True" } else { "False" })
 
 Invoke-GatherSection "BIOS details" {
 	Get-CimInstance -ClassName Win32_BIOS | ForEach-Object {
-		$tsenv:SerialNumber = "$($_.SerialNumber)".Trim()
+		$script:gatheredVariables['SerialNumber'] = ("$($_.SerialNumber)".Trim())
 	}
 }
 
 if ($env:PROCESSOR_ARCHITEW6432) {
 	if ($env:PROCESSOR_ARCHITEW6432 -eq "AMD64") {
-		$tsenv:Architecture = "x64"
+		$script:gatheredVariables['Architecture'] = ("x64")
 	}
 	else {
-		$tsenv:Architecture = $env:PROCESSOR_ARCHITEW6432.ToUpper()
+		$script:gatheredVariables['Architecture'] = ($env:PROCESSOR_ARCHITEW6432.ToUpper())
 	}
 }
 else {
 	if ($env:PROCESSOR_ARCHITECTURE -eq "AMD64") {
-		$tsenv:Architecture = "x64"
+		$script:gatheredVariables['Architecture'] = ("x64")
 	}
 	else {
-		$tsenv:Architecture = "$env:PROCESSOR_ARCHITECTURE".ToUpper()
+		$script:gatheredVariables['Architecture'] = ("$env:PROCESSOR_ARCHITECTURE".ToUpper())
 	}
 }
 
 Invoke-GatherSection "processor details" {
 	Get-CimInstance -ClassName Win32_Processor -Property MaxClockSpeed,SecondLevelAddressTranslationExtensions | ForEach-Object {
-		$tsenv:ProcessorSpeed = $_.MaxClockSpeed
-		$tsenv:SupportsSLAT = $_.SecondLevelAddressTranslationExtensions
+		$script:gatheredVariables['ProcessorSpeed'] = ($_.MaxClockSpeed)
+		$script:gatheredVariables['SupportsSLAT'] = ($_.SecondLevelAddressTranslationExtensions)
 	}
 }
 
 # TODO: Capable architecture
 
-# The values below are also kept in script variables: the make, model and system aliases
-# are built from them, and each $tsenv: read is a request to the client engine (and
-# querying WMI again costs more)
+# Keep the values used to build aliases locally, avoiding repeated WMI queries.
 $make = ""
 $model = ""
 $csModel = ""
@@ -170,7 +190,7 @@ Invoke-GatherSection "computer system details" {
 		$script:make = "$($_.Manufacturer)".Trim()
 		$script:csModel = "$($_.Model)".Trim()
 		$script:model = $script:csModel
-		$tsenv:Memory = [int] ($_.TotalPhysicalMemory / 1024 / 1024)
+		$script:gatheredVariables['Memory'] = ([int] ($_.TotalPhysicalMemory / 1024 / 1024))
 	}
 }
 
@@ -185,19 +205,19 @@ Invoke-GatherSection "base board details" {
 			$script:model = $script:product
 		}
 	}
-	$tsenv:Product = $script:product
+	$script:gatheredVariables['Product'] = ($script:product)
 }
 
 # Written after the base board section, which fills in a missing make or model
-$tsenv:Manufacturer = $make
-$tsenv:Make = $make
-$tsenv:Model = $model
+$script:gatheredVariables['Manufacturer'] = ($make)
+$script:gatheredVariables['Make'] = ($make)
+$script:gatheredVariables['Model'] = ($model)
 
 Invoke-GatherSection "computer system product details" {
 	Get-CimInstance -ClassName Win32_ComputerSystemProduct | ForEach-Object {
-		$tsenv:UUID = "$($_.UUID)".Trim()
+		$script:gatheredVariables['UUID'] = ("$($_.UUID)".Trim())
 		$script:cspVersion = "$($_.Version)".Trim()
-		$tsenv:CSPVersion = $script:cspVersion
+		$script:gatheredVariables['CSPVersion'] = ($script:cspVersion)
 	}
 }
 
@@ -206,8 +226,8 @@ Invoke-GatherSection "system information" {
 		$script:baseBoardProduct = "$($_.BaseBoardProduct)".Trim()
 		$script:systemSku = "$($_.SystemSku)".Trim()
 		$script:systemVersion = "$($_.SystemVersion)".Trim()
-		$tsenv:BaseBoardProduct = $script:baseBoardProduct
-		$tsenv:SystemSku = $script:systemSku
+		$script:gatheredVariables['BaseBoardProduct'] = ($script:baseBoardProduct)
+		$script:gatheredVariables['SystemSku'] = ($script:systemSku)
 	}
 }
 
@@ -233,16 +253,16 @@ catch {
 	}
 }
 if ($isUEFI) {
-	$tsenv:IsUEFI = "True"
-	$tsenv:SetupMode = "UEFI"
+	$script:gatheredVariables['IsUEFI'] = ("True")
+	$script:gatheredVariables['SetupMode'] = ("UEFI")
 }
 else {
-	$tsenv:IsUEFI = "False"
-	$tsenv:SetupMode = "BIOS"
+	$script:gatheredVariables['IsUEFI'] = ("False")
+	$script:gatheredVariables['SetupMode'] = ("BIOS")
 }
 
 # TEST: Battery
-$tsenv:IsOnBattery = $false
+$script:gatheredVariables['IsOnBattery'] = ($false)
 Invoke-GatherSection "battery details" {
 	$bFoundAC = $false
 	$bFoundBattery = $false
@@ -253,54 +273,54 @@ Invoke-GatherSection "battery details" {
 		}
 	}
 	If ($bFoundBattery -and !$bFoundAC) {
-		$tsenv:IsOnBattery = $true
+		$script:gatheredVariables['IsOnBattery'] = ($true)
 	} else {
-		$tsenv:IsOnBattery = $false
+		$script:gatheredVariables['IsOnBattery'] = ($false)
 	}
 }
 
 #https://docs.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-getproductinfo
 switch ($sku)
 {
-	0       {$tsenv:OSSku ="Undefined";break}
-	1       {$tsenv:OSSku ="Ultimate Edition";break}
-	2       {$tsenv:OSSku ="Home Basic Edition";break}
-	3       {$tsenv:OSSku ="Home Basic Premium Edition";break}
-	4       {$tsenv:OSSku ="Enterprise Edition";break}
-	5       {$tsenv:OSSku ="Home Basic N Edition";break}
-	6       {$tsenv:OSSku ="Business Edition";break}
-	7       {$tsenv:OSSku ="Standard Server Edition";break}
-	8       {$tsenv:OSSku ="Datacenter Server Edition";break}
-	9       {$tsenv:OSSku ="Small Business Server Edition";break}
-	10      {$tsenv:OSSku ="Enterprise Server Edition";break}
-	11      {$tsenv:OSSku ="Web Server";break}
-	12      {$tsenv:OSSku ="Datacenter Server Core Edition";break}
-	13      {$tsenv:OSSku ="Standard Server Core Edition";break}
-	14      {$tsenv:OSSku ="Enterprise Server Core Edition";break}
-	15      {$tsenv:OSSku ="Storage Server Standard";break}
-	16      {$tsenv:OSSku ="Storage Server Workgroup";break}
-	17      {$tsenv:OSSku ="Storage Server Enterprise";break}
-	18      {$tsenv:OSSku ="Windows Essential Server Solutions";break}
-	19      {$tsenv:OSSku ="Small Business Server Premium";break}
-	20      {$tsenv:OSSku ="Storage Express Server Edition";break}
-	21      {$tsenv:OSSku ="Server Foundation";break}
-	22      {$tsenv:OSSku ="Storage Workgroup Server Edition";break}
-	23      {$tsenv:OSSku ="Windows Essential Server Solutions";break}
-	24      {$tsenv:OSSku ="Server For Small Business Edition";break}
-	25      {$tsenv:OSSku ="Small Business Server Premium Edition";break}
-	30      {$tsenv:OSSku ="Pro Edition";break}
-	40      {$tsenv:OSSku ="Server Hyper Core V";break}
-	48		{$tsenv:OSSku ="Enterprise Edition";break}
-	50      {$tsenv:OSSku ="Datacenter Server Edition";break}
-	54      {$tsenv:OSSku ="Enterpise N Edition";break}
-	62      {$tsenv:OSSku ="Home N Edition";break}
-	65      {$tsenv:OSSku ="Home Edition";break}
-	68      {$tsenv:OSSku ="Mobile Edition";break}
-	79		{$tsenv:OSSku ="Education Edition";break}
-	81		{$tsenv:OSSku ="Enterprise 2015 LTSB";break}
-	82		{$tsenv:OSSku ="Enterprise 2015 N LTSB";break}
-	85		{$tsenv:OSSku ="Mobile Enterprise";break}
-	default {$tsenv:OSSku ="Not Supported";break}
+	0       {$script:gatheredVariables['OSSku'] = ("Undefined");break}
+	1       {$script:gatheredVariables['OSSku'] = ("Ultimate Edition");break}
+	2       {$script:gatheredVariables['OSSku'] = ("Home Basic Edition");break}
+	3       {$script:gatheredVariables['OSSku'] = ("Home Basic Premium Edition");break}
+	4       {$script:gatheredVariables['OSSku'] = ("Enterprise Edition");break}
+	5       {$script:gatheredVariables['OSSku'] = ("Home Basic N Edition");break}
+	6       {$script:gatheredVariables['OSSku'] = ("Business Edition");break}
+	7       {$script:gatheredVariables['OSSku'] = ("Standard Server Edition");break}
+	8       {$script:gatheredVariables['OSSku'] = ("Datacenter Server Edition");break}
+	9       {$script:gatheredVariables['OSSku'] = ("Small Business Server Edition");break}
+	10      {$script:gatheredVariables['OSSku'] = ("Enterprise Server Edition");break}
+	11      {$script:gatheredVariables['OSSku'] = ("Web Server");break}
+	12      {$script:gatheredVariables['OSSku'] = ("Datacenter Server Core Edition");break}
+	13      {$script:gatheredVariables['OSSku'] = ("Standard Server Core Edition");break}
+	14      {$script:gatheredVariables['OSSku'] = ("Enterprise Server Core Edition");break}
+	15      {$script:gatheredVariables['OSSku'] = ("Storage Server Standard");break}
+	16      {$script:gatheredVariables['OSSku'] = ("Storage Server Workgroup");break}
+	17      {$script:gatheredVariables['OSSku'] = ("Storage Server Enterprise");break}
+	18      {$script:gatheredVariables['OSSku'] = ("Windows Essential Server Solutions");break}
+	19      {$script:gatheredVariables['OSSku'] = ("Small Business Server Premium");break}
+	20      {$script:gatheredVariables['OSSku'] = ("Storage Express Server Edition");break}
+	21      {$script:gatheredVariables['OSSku'] = ("Server Foundation");break}
+	22      {$script:gatheredVariables['OSSku'] = ("Storage Workgroup Server Edition");break}
+	23      {$script:gatheredVariables['OSSku'] = ("Windows Essential Server Solutions");break}
+	24      {$script:gatheredVariables['OSSku'] = ("Server For Small Business Edition");break}
+	25      {$script:gatheredVariables['OSSku'] = ("Small Business Server Premium Edition");break}
+	30      {$script:gatheredVariables['OSSku'] = ("Pro Edition");break}
+	40      {$script:gatheredVariables['OSSku'] = ("Server Hyper Core V");break}
+	48		{$script:gatheredVariables['OSSku'] = ("Enterprise Edition");break}
+	50      {$script:gatheredVariables['OSSku'] = ("Datacenter Server Edition");break}
+	54      {$script:gatheredVariables['OSSku'] = ("Enterpise N Edition");break}
+	62      {$script:gatheredVariables['OSSku'] = ("Home N Edition");break}
+	65      {$script:gatheredVariables['OSSku'] = ("Home Edition");break}
+	68      {$script:gatheredVariables['OSSku'] = ("Mobile Edition");break}
+	79		{$script:gatheredVariables['OSSku'] = ("Education Edition");break}
+	81		{$script:gatheredVariables['OSSku'] = ("Enterprise 2015 LTSB");break}
+	82		{$script:gatheredVariables['OSSku'] = ("Enterprise 2015 N LTSB");break}
+	85		{$script:gatheredVariables['OSSku'] = ("Mobile Enterprise");break}
+	default {$script:gatheredVariables['OSSku'] = ("Not Supported");break}
 }
 
 # TODO: GetCurrentOSInfo
@@ -443,15 +463,14 @@ catch {
 if ([string]::IsNullOrWhiteSpace($makeAlias)) { $makeAlias = $make }
 if ([string]::IsNullOrWhiteSpace($modelAlias)) { $modelAlias = $model }
 if ([string]::IsNullOrWhiteSpace($systemAlias)) { $systemAlias = $defaultSystem }
-$tsenv:MakeAlias = if ([string]::IsNullOrWhiteSpace($makeAlias)) { "NA" } else { $makeAlias }
-$tsenv:ModelAlias = if ([string]::IsNullOrWhiteSpace($modelAlias)) { "NA" } else { $modelAlias }
-$tsenv:SystemAlias = if ([string]::IsNullOrWhiteSpace($systemAlias)) { "NA" } else { $systemAlias }
-$tsenv:IsVM = $isVM
+$script:gatheredVariables['MakeAlias'] = $(if ([string]::IsNullOrWhiteSpace($makeAlias)) { "NA" } else { $makeAlias })
+$script:gatheredVariables['ModelAlias'] = $(if ([string]::IsNullOrWhiteSpace($modelAlias)) { "NA" } else { $modelAlias })
+$script:gatheredVariables['SystemAlias'] = $(if ([string]::IsNullOrWhiteSpace($systemAlias)) { "NA" } else { $systemAlias })
+$script:gatheredVariables['IsVM'] = ($isVM)
 
 # Get Hyper-V KVP values if available.  The value names are read from the registry key
-# itself (not Get-ItemProperty, which adds PS* properties of its own) and written with
-# -LiteralPath, since the host chooses the External names and they may contain wildcard
-# characters such as [ or ].
+# itself (not Get-ItemProperty, which adds PS* properties of its own). Hashtable keys
+# preserve literal External names, including characters such as [ or ].
 function Copy-KvpValues {
 	param(
 		[string] $KeyPath,
@@ -463,8 +482,7 @@ function Copy-KvpValues {
 			if ([string]::IsNullOrEmpty($name)) { continue }
 			if ($Names -and $name -notin $Names) { continue }
 			try {
-				Set-Item -LiteralPath "tsenv:$name" -Value $key.GetValue($name)
-				$script:copiedKvpVariablePaths.Add("tsenv:$name")
+				$script:gatheredVariables[$name] = $key.GetValue($name)
 			}
 			catch {
 				Write-Warning "Gather: unable to set the Hyper-V KVP value $($name): $($_.Exception.Message)"
@@ -472,7 +490,6 @@ function Copy-KvpValues {
 		}
 	}
 }
-$script:copiedKvpVariablePaths = [System.Collections.Generic.List[string]]::new()
 Invoke-GatherSection "Hyper-V guest KVP values" {
 	Copy-KvpValues -KeyPath "HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters" -Names @('PhysicalHostName', 'VirtualMachineId', 'VirtualMachineName')
 }
@@ -482,52 +499,10 @@ Invoke-GatherSection "Hyper-V external KVP values" {
 #===============================================================================================
 # CUSTOM SECTION, NOT PRESENT IN THE ORIGINAL SCRIPT
 
-#region Modified - Log gathered task sequence variables (2026-12-03)
-# Only report this gather's variables, not unrelated task sequence secrets.
-$gatheredVariablePaths = @(
-    'tsenv:Architecture'
-    'tsenv:AssetTag'
-    'tsenv:BaseBoardProduct'
-    'tsenv:Chassis'
-    'tsenv:CSPVersion'
-    'tsenvlist:DefaultGateway'
-    'tsenvlist:IPAddress'
-    'tsenv:IsDesktop'
-    'tsenv:IsLaptop'
-    'tsenv:IsOnBattery'
-    'tsenv:IsServer'
-    'tsenv:IsServerCoreOS'
-    'tsenv:IsServerOS'
-    'tsenv:IsSFF'
-    'tsenv:IsTablet'
-    'tsenv:IsUEFI'
-    'tsenv:IsVM'
-    'tsenvlist:MacAddress'
-    'tsenv:Make'
-    'tsenv:MakeAlias'
-    'tsenv:Manufacturer'
-    'tsenv:Memory'
-    'tsenv:Model'
-    'tsenv:ModelAlias'
-    'tsenv:OSCurrentBuild'
-    'tsenv:OSCurrentVersion'
-    'tsenv:OSSku'
-    'tsenv:OSVersion'
-    'tsenv:ProcessorSpeed'
-    'tsenv:Product'
-    'tsenv:SerialNumber'
-    'tsenv:SetupMode'
-    'tsenv:SupportsSLAT'
-    'tsenv:SystemAlias'
-    'tsenv:SystemSku'
-    'tsenv:UUID'
-) + $script:copiedKvpVariablePaths
-
-Write-Host '=== Modified: Gathered task sequence variables ==='
-foreach ($variablePath in ($gatheredVariablePaths | Sort-Object -Unique)) {
-    Invoke-GatherSection "logging $variablePath" {
-        $variable = Get-Item -LiteralPath $variablePath -ErrorAction Stop
-        Write-Host ("{0} = {1}" -f $variable.Name, (@($variable.Value) -join ', '))
-    }
+#region Modified - Log gathered variables (2026-12-03)
+Write-Host '=== Modified: Gathered variables ==='
+foreach ($name in ($script:gatheredVariables.Keys | Sort-Object)) {
+    $value = $script:gatheredVariables[$name]
+    Write-Host ("{0} = {1}" -f $name, (@($value) -join ', '))
 }
 #endregion
