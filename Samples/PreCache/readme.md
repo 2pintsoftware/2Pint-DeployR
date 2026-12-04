@@ -1,36 +1,53 @@
 # Dynamic content pre-cache task sequence
 
-Use an existing Windows device to pre-cache DeployR content for itself and other devices on the network. This example configures BranchCache capacity, downloads driver packs matching the device, caches core content, and caches extra content only when the cache volume meets the capacity condition.
+## TL;DR
 
-The screenshots show the task sequence named **Cache Content Dynamicly**. The configuration, driver-pack, and condition scripts are in this folder.
+This task sequence is designed for broad pre-caching across your environment: deploy it to all devices and let its conditions determine which devices run the cache steps. The group skips virtual machines and devices on VPN, and the extra-content step also checks cache-volume capacity.
+
+Import it with [`PreCacheTSImportFile.json`](./PreCacheTSImportFile.json), the only file needed to import the task sequence:
+
+```powershell
+Import-DeployRTaskSequence -SourceFile .\PreCacheTSImportFile.json
+```
+
+See the [DeployR task sequence import documentation](https://documentation.2pintsoftware.com/deployr/automation-and-powershell/scripting-for-deployr-server).
+
+Use an existing Windows device to pre-cache DeployR content for itself and other devices on the network. This example detects VPN connectivity, then runs the pre-cache steps in a group for LAN, non-VM devices. It configures BranchCache capacity, downloads driver packs matching the device, caches core content, and caches extra content only when the cache volume meets the capacity condition.
+
+![Pre-cache task sequence with an IsOnVPN detection step and a grouped LAN, non-VM cache workflow](./Media/pre-cache-task-sequence-layout.png)
+
+The configuration, driver-pack, VPN-detection, and condition scripts are in this folder as reference, but are already embedded in the task sequence if you import it.  These scripts aren't entended to work outside the task sequence environment.
 
 ## Prerequisites
 
 - DeployR Enterprise for BranchCache peer-to-peer content distribution.
-- Run the task sequence in full Windows, not Windows PE, with administrative/SYSTEM permissions.
-- BranchCache and Storage PowerShell cmdlets must be available. Enable BranchCache before the configuration and download steps.
-- Run the driver-pack script inside a DeployR task sequence using PowerShell 7 so it can access `DeployR.Utility`, task sequence variables, and the DeployR downloader.
+- Run the task sequence in full Windows, not Windows PE, with administrative/SYSTEM permissions. To start it from an existing Windows installation, see [Starting a task sequence in an existing OS](https://documentation.2pintsoftware.com/deployr/deployment-methods/starting-a-task-sequence-in-an-existing-os) or [Running a task sequence from Intune](https://documentation.2pintsoftware.com/deployr/deployment-methods/running-a-task-sequence-from-intune).
+- BranchCache and Storage PowerShell cmdlets must be available. If BranchCache is off, the task sequence enables and configures it automatically before caching.
 - Make the required content available in DeployR. Tag core content items `PreCacheCore` and additional content items `PreCacheExtra`.
 - Configure task sequence `Peering` to allow caching, such as `true`, not `false` or `NoCache`.
-- Set the `OSImage`, `OSImageArchitecture`, `OSImageRelease`, and `OSImageEditionId` variables as appropriate for the **target OS** when using OS-tagged driver packs.
+
 
 ## Task sequence layout
 
-Create these steps in order:
+Create the VPN-detection step first, followed by a group containing the pre-cache steps:
 
-| Order | Step name | Step definition | Script or selection |
+| Order | Step or group | Definition | Script or selection |
 | --- | --- | --- | --- |
-| 1 | Enable BranchCache | Enable BranchCache | Built-in step |
-| 2 | Tweak BC for Cache Host | Run PowerShell script | [Configure-PreCacheMachine.ps1](./Configure-PreCacheMachine.ps1) |
-| 3 | Pre-Cache Model Specific Driver Pack | Run PowerShell script | [PreCacheDriverPack.ps1](./PreCacheDriverPack.ps1) |
-| 4 | Cache CoreApps | Cache content | Tag: `PreCacheCore` |
-| 5 | Cache Extra Content | Cache content | Tag: `PreCacheExtra`; condition: [ConditionFreeSpace.ps1](./ConditionFreeSpace.ps1) |
+| 1 | Create IsOnVPN var | Run PowerShell script | [CreateTSVarIsOnVPN.ps1](./CreateTSVarIsOnVPN.ps1) |
+| 2 | PreCache on LAN and NOT VM | Group | Add conditions so the group runs only on LAN and non-VM devices; see [VPN and non-VM group conditions](#vpn-and-non-vm-group-conditions) |
+| 2.1 | Enable BranchCache | Enable BranchCache | Built-in step |
+| 2.2 | Tweak BC for Cache Host | Run PowerShell script | [Configure-PreCacheMachine.ps1](./Configure-PreCacheMachine.ps1) |
+| 2.3 | Pre-Cache Model Specific Driver Pack | Run PowerShell script | [PreCacheDriverPack.ps1](./PreCacheDriverPack.ps1) |
+| 2.4 | Cache CoreApps | Cache content | Tag: `PreCacheCore` |
+| 2.5 | Cache Extra Content | Cache content | Tag: `PreCacheExtra`; condition: [ConditionFreeSpace.ps1](./ConditionFreeSpace.ps1) |
 
-### 1. Enable BranchCache
+### 2.1 Enable BranchCache
 
-Add the built-in **Enable BranchCache** step first. Later steps depend on BranchCache being enabled.
+Add the built-in **Enable BranchCache** step first in the group. Later steps depend on BranchCache being enabled.
 
-### 2. Configure the cache host
+![Enable BranchCache step selected in the pre-cache group](./Media/enable-branchcache.png)
+
+### 2.2 Configure the cache host
 
 Add a **Run PowerShell script** step named **Tweak BC for Cache Host**. Paste the contents of [Configure-PreCacheMachine.ps1](./Configure-PreCacheMachine.ps1) into the **Script** editor, as shown below. The inline example leaves **Script name**, **Parameters**, and **Content ID** unset.
 
@@ -77,7 +94,7 @@ Adjust the sizing variables near the top of [Configure-PreCacheMachine.ps1](./Co
 
 > **Space limitation:** The script does not reserve free space or cap the cache target to currently available space. The 10% floor, 40% target, or a retained larger limit can exceed what a nearly full volume can accommodate. Reclaimable space is a sizing calculation, not an instruction to clear the cache.
 
-### 3. Pre-cache this device's driver packs
+### 2.3 Pre-cache this device's driver packs
 
 Add a **Run PowerShell script** step named **Pre-Cache Model Specific Driver Pack**. Paste [PreCacheDriverPack.ps1](./PreCacheDriverPack.ps1) into the inline **Script** editor.
 
@@ -93,7 +110,7 @@ The script:
 
 It updates `DriverPackCount` and logs the download paths. No match produces a warning and downloads nothing. The script does **not** copy, inject, or install drivers, although the DeployR downloader may prepare the requested content after downloading.
 
-### 4. Cache core content
+### 2.4 Cache core content
 
 Add a **Cache content** step named **Cache CoreApps**:
 
@@ -108,7 +125,7 @@ Add a **Cache content** step named **Cache CoreApps**:
 
 This step has no capacity condition in this example. Add `PreCacheCore` to the content items you want included; the step's name does not restrict it to applications.
 
-### 5. Cache extra content conditionally
+### 2.5 Cache extra content conditionally
 
 Add a **Cache content** step named **Cache Extra Content**:
 
@@ -142,20 +159,25 @@ For example, a 600 GiB volume with 200 GiB free and a 50 GiB cache passes. With 
 
 Change `$minimumVolumeSize` and `$minimumReclaimableSpace` near the top of [ConditionFreeSpace.ps1](./ConditionFreeSpace.ps1) to customize this gate. These values are independent of the configuration script's sizing thresholds. The condition returns one Boolean: `$true` runs this step; `$false` or a condition error skips it. It does not clear or resize the cache and does not check the total size of the selected extra content.
 
-## Optional: skip downloads while on VPN
+## VPN and non-VM group conditions
 
-Run [CreateTSVarIsOnVPN.ps1](./CreateTSVarIsOnVPN.ps1) as a normal script step to populate the DeployR task sequence variable `IsOnVPN`. Use that variable in a condition query on subsequent steps or groups; do not paste the script into a condition's Script editor.
+Run [CreateTSVarIsOnVPN.ps1](./CreateTSVarIsOnVPN.ps1) as the **Create IsOnVPN var** step before the group. Paste the script into its **Script** editor and run it inside a DeployR task sequence with `DeployR.Utility` available. Do not paste it into a condition's Script editor.
 
-1. Add a **Run PowerShell script** step before the download group or individual steps and paste the script into its **Script** editor. Run it inside a DeployR task sequence with `DeployR.Utility` available.
-2. Add any custom adapter names or description patterns to `$CustomVpnAdapterPatterns` near the top. Wildcards are supported, for example `'*Contoso Tunnel*'`.
-3. In the download group or individual step's **Options > Conditions**, add a task sequence variable condition query: variable `IsOnVPN`, operator **equals**, value `False`. This allows downloads only when off VPN. Use `True` instead for steps that should run only on VPN.
-4. Test with your VPN connected and disconnected, including when DeployR runs as SYSTEM. Rerun the detection step before later decisions if connectivity may have changed.
+On the **PreCache on LAN and NOT VM** group's **Options > Conditions**:
+
+1. Add a task sequence variable condition query for `IsOnVPN`, operator **equals**, value `False`. This allows the group to run only when off VPN.
+2. Add a task sequence variable condition query for `isVM`, operator **equals**, value `false`.
+3. Keep the existing space condition on **Cache Extra Content**. Group and step conditions are both evaluated, so the extra-content step still requires sufficient cache-volume capacity.
+
+![Pre-cache group conditions requiring isVM and isOnVPN to equal false](./Media/pre-cache-group-conditions.png)
+
+Add any custom adapter names or description patterns to `$CustomVpnAdapterPatterns` near the top of [CreateTSVarIsOnVPN.ps1](./CreateTSVarIsOnVPN.ps1). Wildcards are supported, for example `'*Contoso Tunnel*'`. Test with your VPN connected and disconnected, including when DeployR runs as SYSTEM. Rerun the detection step before later decisions if connectivity may have changed.
 
 The script sets `IsOnVPN` to `True` when a connected Windows VPN profile or an active matching VPN adapter is detected; otherwise it sets it to `False`. It does not return a Boolean on the success pipeline. It checks common Windows, Cisco, GlobalProtect, Fortinet, WireGuard, OpenVPN, SonicWall, Ivanti/Pulse, Citrix, Check Point, Zscaler, and other adapter names. Adapter checks require an **Up** adapter with a usable IP address, not just an installed VPN client. Full Windows with the VpnClient, NetAdapter, and NetTCPIP modules is required. Query or variable-write errors fail the script; do not enable continue-on-error on the detection step, since a previous variable value could otherwise be used.
 
 This is heuristic detection: an unknown or adapterless VPN can be missed, and a client that leaves its adapter Up with an IP address while disconnected can cause a false VPN detection. Under SYSTEM, per-user VPN profiles have limited visibility; machine-wide adapter checks help but do not guarantee detection of every tunnel.
 
-Keep the existing space condition on **Cache Extra Content**. Applying the `IsOnVPN` variable condition query to a parent download group lets both gates apply without replacing the space check. Run the variable-creation step before that group, not inside it, so the variable exists when the group's condition is evaluated. This optional condition is not shown in the screenshots.
+Run the variable-creation step before the group, not inside it, so the variable exists when the group's condition is evaluated. The group condition gates all pre-cache steps, while the space condition continues to gate only **Cache Extra Content**.
 
 ## Expected results and troubleshooting
 
