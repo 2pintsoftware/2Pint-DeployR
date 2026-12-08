@@ -66,6 +66,9 @@ try {
             }
             $Variables.PA_HyperVVMName = $HyperVParameters.VirtualMachineName
         }
+        else{
+            
+        }
     } catch {
         Write-Warning "Hyper-V inventory unavailable: $_"
     }
@@ -150,7 +153,11 @@ try {
     } catch {
         Write-Warning "StifleR version unavailable: $_"
     }
-
+    $ComputerName = ${TSEnv:ComputerName}
+    if ($null -eq $ComputerName) {
+        $ComputerName = $env:COMPUTERNAME
+    }
+    
     foreach ($Name in @($Variables.Keys)) {
         if ([string]::IsNullOrWhiteSpace([string]$Variables[$Name])) {
             $Variables[$Name] = 'NA'
