@@ -4,13 +4,56 @@
 
 This task sequence is designed for broad pre-caching across your environment: deploy it to all devices and let its conditions determine which devices run the cache steps. The group skips virtual machines and devices on VPN, and the extra-content step also checks cache-volume capacity.
 
-Import it with [`PreCacheTSImportFile.json`](./PreCacheTSImportFile.json), the only file needed to import the task sequence:
+Use [ImportPreCacheTS.ps1](./ImportPreCacheTS.ps1) to download the task sequence JSON,
+load the DeployR module, connect to your server, and import it into your environment:
+
+```powershell
+.\ImportPreCacheTS.ps1
+```
+
+See [Download and import with PowerShell](#download-and-import-with-powershell)
+for prerequisites and an example targeting a specific server.
+
+Alternatively, if you have already loaded `DeployR.Utility` and connected to your
+server, download [`PreCacheTSImportFile.json`](./PreCacheTSImportFile.json) and import it directly:
 
 ```powershell
 Import-DeployRTaskSequence -SourceFile .\PreCacheTSImportFile.json
 ```
 
 See the [DeployR task sequence import documentation](https://documentation.2pintsoftware.com/deployr/automation-and-powershell/scripting-for-deployr-server).
+
+### Download and import with PowerShell
+
+Run [ImportPreCacheTS.ps1](./ImportPreCacheTS.ps1) from a machine with internet access,
+the DeployR client module installed, and permission to create task sequences:
+
+1. Download [ImportPreCacheTS.ps1](./ImportPreCacheTS.ps1) to the machine where you
+   manage DeployR. Open PowerShell in the folder containing the saved script.
+2. Run the script to download the latest JSON from GitHub, load `DeployR.Utility`,
+   connect to the configured DeployR server, and import the task sequence:
+
+   ```powershell
+   .\ImportPreCacheTS.ps1
+   ```
+
+   To specify a server and download location:
+
+   ```powershell
+   .\ImportPreCacheTS.ps1 -DownloadFolder 'C:\Temp\DeployR' -DeployRUrl 'https://deployr.contoso.com:7281'
+   ```
+
+3. Confirm **Cache Content Dynamicly** appears in the DeployR task sequence list.
+
+The script uses the locally configured `ClientPasscode` when available; otherwise,
+it uses the module's normal authentication flow. The downloaded
+`PreCacheTSImportFile.json` remains in the user's temp folder (or `DownloadFolder`);
+an existing local copy is replaced. Importing does not run the task sequence.
+
+If module loading fails, install the DeployR client or make `DeployR.Utility`
+available on `PSModulePath`. For connection or permission errors, check the target
+server and authentication configuration. An existing task sequence with the same
+ID causes the import to fail rather than overwrite it.
 
 Use an existing Windows device to pre-cache DeployR content for itself and other devices on the network. This example detects VPN connectivity, then runs the pre-cache steps in a group for LAN, non-VM devices. It configures BranchCache capacity, downloads driver packs matching the device, caches core content, and caches extra content only when the cache volume meets the capacity condition.
 
