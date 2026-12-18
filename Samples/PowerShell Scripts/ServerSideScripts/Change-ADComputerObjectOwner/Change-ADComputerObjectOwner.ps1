@@ -19,7 +19,7 @@ and if it doesn't have permissions to do that, it will fail.
 param(
     [string]$ComputerName,
     [string]$NewOwner,
-    [string]$OU,
+    [string]$OU, #Prevents error Parameter cannot be processed because the parameter name 'OU' is ambiguous
     [string]$DryRun
 )
 $ouPath = $OU
