@@ -20,6 +20,12 @@ This folder contains samples for `postinit.ps1` and `postauth.ps1`; it does not 
 
 Runs after WinPE networking is initialized. The sample checks whether `Test-DeployRConnection.ps1` is present beside it and dot-sources that script.
 
+### `Alert-ClientServerVersionMismatch.ps1`
+
+Acts as a DeployR task-sequence safety gate for client/server version mismatches. It reads `DEPLOYRCLIENTVERSION` and `DEPLOYRSERVERVERSION` from the task-sequence environment. Matching versions exit with code `0`, allowing the task sequence to continue. Missing or mismatched versions show a dialog with options to continue (exit `0`) or fail (exit `124`); the dialog defaults to continue after 30 seconds. If the dialog cannot be displayed, the script continues by default.
+
+The `postauth.ps1` sample checks for this script beside it and dot-sources it. It can also be used as a task-sequence PowerShell step.
+
 ### `Test-DeployRConnection.ps1`
 
 Checks for a usable IPv4 network configuration, then tests TCP connectivity to the DeployR server on port `7281`. It retries for up to two minutes and writes a transcript to `_2P\Logs` (or `$env:TEMP` if that log folder is unavailable). It reads the server host from `TSENV:DEPLOYRHOST` when the TSENV provider is available; otherwise it uses the sample fallback `deployr.company.com`, which should be changed for your environment if needed. It exits with code `1` when no network configuration is found, `2` when it cannot connect, and `0` on success.
